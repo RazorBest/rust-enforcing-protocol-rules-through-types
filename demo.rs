@@ -1,28 +1,23 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use crate::crypto::{FSChaCha20Poly1305, FSChaCha20Stream};
 
 const HEADER_LEN: usize = 4;
 
 pub struct ProtocolCipher {
-    pub header_cipher: Option<FSChaCha20Stream>,
+    pub header_cipher: Rc<RefCell<Option<FSChaCha20Stream>>>,
     pub payload_cipher: FSChaCha20Poly1305,
 }
 
 impl ProtocolCipher {
     pub fn get_new_header_decryptor(&mut self) -> Result<HeaderDecryptor, String> {
-        let Some(header_cipher) = self.header_cipher.take() else {
+        let Some(header_cipher) = self.header_cipher.borrow_mut().take() else {
             return Err("A header decryptor is already being used".to_string())
         };
 
-        Ok(HeaderDecryptor::new(header_cipher))
-    }
-
-    pub fn reown_header_cipher(&mut self, header_cipher: FSChaCha20Stream) -> Result<(), String> {
-        if self.header_cipher.is_some() {
-            return Err("Can't own a header_cipher. Already owning one".to_string())
-        }
-        self.header_cipher = Some(header_cipher);
-
-        Ok(())
+        // Give self.header, so it can be restored when HeaderDecryptor is destroyed
+        Ok(HeaderDecryptor::new(header_cipher, self.header_cipher.clone()))
     }
 }
 
@@ -31,15 +26,17 @@ impl ProtocolCipher {
 pub struct HeaderDecryptor {
     pub remaining_bytes: usize,
     pub header_cipher: FSChaCha20Stream,
+    original_container: Rc<RefCell<Option<FSChaCha20Stream>>>,
     // Dummy for internal state
     _acc: HeaderResult,
 }
 
 impl HeaderDecryptor {
-    fn new(header_cipher: FSChaCha20Stream) -> Self {
+    fn new(header_cipher: FSChaCha20Stream, original_container: Rc<RefCell<Option<FSChaCha20Stream>>>) -> Self {
         Self {
             remaining_bytes: HEADER_LEN, 
             header_cipher: header_cipher,
+            original_container: original_container,
             _acc: HeaderResult::new(),
         }
     }
@@ -59,11 +56,12 @@ impl HeaderDecryptor {
 
     /// Tries to destroy this instance, returning back the owned cipher and the parsed result.
     /// Otherwise, it returns back the instance.
-    pub fn try_end(self) -> Result<(FSChaCha20Stream, usize), Self> {
+    pub fn try_end(self) -> Result<usize, Self> {
         if self.remaining_bytes > 0 {
             Err(self)
         } else {
-            Ok((self.header_cipher, self._acc.get_result()))
+            *self.original_container.borrow_mut() = self.header_cipher;
+            Ok(self._acc.get_result())
         }
     }
 }
@@ -120,9 +118,7 @@ impl Protocol {
                 // TODO: Pass the decrypted data to some other part of the protocol
                 
                 match header_decryptor.try_end() {
-                    Ok((header_cipher, length)) => {
-                        self.cipher.reown_header_cipher(header_cipher);
-
+                    Ok(length) => {
                         ProtocolState::ReadingPayload(length)
                     }
                     Err(header_decryptor) => {
